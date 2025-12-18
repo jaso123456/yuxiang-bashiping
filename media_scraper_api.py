@@ -9,6 +9,8 @@ from urllib.parse import urljoin, urlparse
 import yt_dlp
 import logging
 import sys
+import re  # 用于正则提取
+import json # 用于解析 Pinterest 数据
 
 # 1. 配置日志
 logging.basicConfig(
@@ -141,10 +143,93 @@ async def extract_media(request: ScrapeRequest = Body(...)):
     except Exception as e:
         logger.warning(f"yt-dlp 解析跳过: {str(e)}")
 
-    # 3. 普通图片解析 (兜底)
-    # 只有当上面都没找到时，才去翻网页里的 img 标签，避免抓到一堆无关图标
+    # 3. Pinterest 专用深度解析 (JSON 数据挖掘)
+    if 'pinterest' in target_url and not any(a['type'] == 'video' for a in extracted_assets):
+        try:
+            logger.info("尝试 Pinterest 深度解析 (PWS_DATA)...")
+            if 'response' not in locals():
+                 response = requests.get(target_url, headers=headers, timeout=10)
+            
+            # 方法 A: 尝试解析 __PWS_DATA__ JSON
+            # Pinterest 将视频数据藏在这个 script 标签里
+            script_tag = soup.find('script', id='__PWS_DATA__')
+            if script_tag:
+                try:
+                    data = json.loads(script_tag.string)
+                    # 递归查找 JSON 中的 mp4 链接
+                    def find_mp4(obj):
+                        if isinstance(obj, str):
+                            if '.mp4' in obj and obj.startswith('http'):
+                                return [obj]
+                        elif isinstance(obj, list):
+                            res = []
+                            for item in obj:
+                                res.extend(find_mp4(item))
+                            return res
+                        elif isinstance(obj, dict):
+                            res = []
+                            for v in obj.values():
+                                res.extend(find_mp4(v))
+                            return res
+                        return []
+                    
+                    found_urls = find_mp4(data)
+                    # 过滤并去重，优先找高清 720p
+                    video_urls = list(set([u for u in found_urls if 'pinimg' in u]))
+                    video_urls.sort(key=lambda x: '720p' in x, reverse=True)
+
+                    if video_urls:
+                        extracted_assets.append({
+                            "type": "video",
+                            "src": video_urls[0],
+                            "thumbnail": None,
+                            "title": "Pinterest Video (PWS)",
+                            "referer": target_url
+                        })
+                        logger.info(f"Pinterest PWS 解析成功: {video_urls[0]}")
+                except Exception as json_err:
+                    logger.warning(f"PWS JSON 解析失败: {json_err}")
+
+            # 方法 B: 如果 JSON 失败，尝试更宽泛的正则 (原有逻辑增强)
+            if not any(a['type'] == 'video' for a in extracted_assets):
+                logger.info("尝试正则暴力提取...")
+                # 寻找所有 .mp4 结尾的 URL
+                video_matches = re.findall(r'(https?://[^"\'\s]+\.mp4)', response.text)
+                
+                # 清洗 URL (去掉转义斜杠)
+                clean_urls = [u.replace('\\/', '/') for u in video_matches]
+                # 过滤掉不相关的 mp4
+                clean_urls = list(set([u for u in clean_urls if 'pinterest' in u or 'pinimg' in u]))
+                
+                best_video = None
+                for v in clean_urls:
+                    if '720p' in v:
+                        best_video = v
+                        break
+                if not best_video and clean_urls:
+                    best_video = clean_urls[0]
+                
+                if best_video:
+                    extracted_assets.append({
+                        "type": "video",
+                        "src": best_video,
+                        "thumbnail": None,
+                        "title": "Pinterest Video (Regex)",
+                        "referer": target_url
+                    })
+                    logger.info(f"Pinterest 正则补救成功: {best_video}")
+
+        except Exception as e:
+            logger.warning(f"Pinterest 解析补充失败: {str(e)}")
+
+    # 4. 普通图片解析 (兜底)
     if not extracted_assets:
         try:
+            # 确保 soup 存在
+            if 'soup' not in locals():
+                if 'response' not in locals(): response = requests.get(target_url, headers=headers, timeout=10)
+                soup = BeautifulSoup(response.content, 'html.parser')
+
             for img in soup.find_all('img'):
                 src = img.get('src') or img.get('data-src')
                 # 过滤掉太小的图标和头像
